@@ -3,3 +3,4 @@ uvicorn[standard]>=0.30,<1.0
 mediapipe>=0.10.18
 opencv-python>=4.10
 websockets>=12,<18
+faster-whisper>=1.1,<2.0

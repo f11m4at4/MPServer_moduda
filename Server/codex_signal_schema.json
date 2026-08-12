@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": ["0", "1", "2", "3"]
+    }
+  },
+  "required": ["type"],
+  "additionalProperties": false
+}

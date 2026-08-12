@@ -10,9 +10,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import json
 import logging
+import os
 from pathlib import Path
+import queue
+import shutil
+import subprocess
 import threading
 import time
 from urllib.request import urlretrieve
@@ -21,9 +26,12 @@ from typing import Any
 
 import cv2
 import mediapipe as mp
+import numpy as np
+import sounddevice as sd
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse
+from PIL import Image, ImageDraw, ImageFont
 
 LOGGER = logging.getLogger("mp_server")
 app = FastAPI(title="MediaPipe Hand Motion Server")
@@ -33,6 +41,8 @@ HAND_CONNECTIONS = (
     (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
 )
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+LIGHT_ON_SIGNAL = "3"
+LIGHT_OFF_SIGNAL = "1"
 
 
 class ConnectionManager:
@@ -71,6 +81,10 @@ class ConnectionManager:
 clients = ConnectionManager()
 latest_jpeg: bytes | None = None
 frame_lock = threading.Lock()
+latest_stt_text = "STT 대기 중..."
+stt_lock = threading.Lock()
+FONT_PATH = Path(r"C:\Windows\Fonts\malgun.ttf")
+CODEX_SCHEMA_PATH = Path(__file__).with_name("codex_signal_schema.json")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -204,6 +218,183 @@ def draw_hands(frame: Any, hands: list[dict[str, Any]]) -> None:
             cv2.circle(frame, point, 4, (0, 0, 255), -1)
 
 
+def update_stt_text(text: str) -> None:
+    """Store the latest recognition result for the local OpenCV display."""
+    global latest_stt_text
+    with stt_lock:
+        latest_stt_text = text
+
+
+@functools.lru_cache(maxsize=1)
+def stt_font() -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load the display font once instead of for every camera frame."""
+    return ImageFont.truetype(str(FONT_PATH), 28) if FONT_PATH.is_file() else ImageFont.load_default()
+
+
+def draw_stt_overlay(frame: Any) -> None:
+    """Render the latest STT result in the Python/OpenCV camera window."""
+    with stt_lock:
+        text = latest_stt_text
+
+    # OpenCV's built-in fonts do not render Korean. Pillow with Malgun Gothic
+    # preserves Korean text before the image is converted back to OpenCV BGR.
+    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(image)
+    font = stt_font()
+    label = f"STT: {text}"
+    left, top, right, bottom = draw.textbbox((0, 0), label, font=font)
+    padding = 12
+    draw.rounded_rectangle(
+        (12, 12, right - left + padding * 2 + 12, bottom - top + padding * 2 + 12),
+        radius=8,
+        fill=(0, 0, 0),
+    )
+    draw.text((12 + padding, 12 + padding), label, font=font, fill=(255, 255, 255))
+    frame[:] = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+
+
+def stt_signal(transcript: str) -> str | None:
+    """Map a Korean light command to the WebSocket protocol signal.
+
+    Spaces are discarded so both ``불 켜``/``불켜`` and ``불 꺼``/``불꺼``
+    are accepted.
+    """
+    normalized = "".join(transcript.split())
+    if "불켜" in normalized:
+        return LIGHT_ON_SIGNAL
+    if "불꺼" in normalized:
+        return LIGHT_OFF_SIGNAL
+    return None
+
+
+def find_codex_executable(configured_path: str | None) -> str | None:
+    """Find Codex CLI even when the IDE extension directory is not on PATH."""
+    if configured_path:
+        path = Path(configured_path)
+        return str(path) if path.is_file() else None
+
+    if executable := shutil.which("codex"):
+        return executable
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        extension_root = Path(local_app_data).parents[1] / ".vscode" / "extensions"
+        candidates = sorted(
+            extension_root.glob("openai.chatgpt-*/bin/windows-x86_64/codex.exe"),
+            reverse=True,
+        )
+        if candidates:
+            return str(candidates[0])
+    return None
+
+
+def codex_signal(transcript: str, timeout: int, executable_path: str | None) -> str | None:
+    """Ask local ``codex exec`` to map STT text to the client signal format."""
+    executable = find_codex_executable(executable_path)
+    if not executable:
+        LOGGER.error("Codex CLI was not found. Install it, add it to PATH, or use --codex-path.")
+        return None
+    prompt = (
+        "Classify this Korean STT text for the light-control protocol. "
+        "Return type '1' only when it means turn the light off (불꺼/불 꺼), "
+        "which is the fist (주먹) signal. Return type '3' only when it means "
+        "turn the light on (불켜/불 켜), which is the paper (보) signal. "
+        "Return type '0' for every other text. Follow the supplied JSON schema exactly.\n"
+        f"STT text: {transcript}"
+    )
+    try:
+        result = subprocess.run(
+            [
+                executable, "exec", "--ephemeral", "--skip-git-repo-check",
+                "--sandbox", "read-only", "--output-schema", str(CODEX_SCHEMA_PATH), prompt,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+        LOGGER.error("Codex exec failed: %s", error)
+        return None
+
+    if result.returncode:
+        LOGGER.error("Codex exec failed (%s): %s", result.returncode, result.stderr.strip())
+        return None
+    try:
+        payload = json.loads(result.stdout)
+        signal = str(payload.get("type"))
+    except (json.JSONDecodeError, AttributeError):
+        LOGGER.error("Codex exec returned invalid JSON: %s", result.stdout.strip())
+        return None
+    return signal if signal in {"0", "1", "2", "3"} else None
+
+
+def transcribe_audio(model: Any, audio: np.ndarray, language: str) -> str:
+    """Transcribe one microphone chunk with the local faster-whisper model."""
+    segments, _ = model.transcribe(
+        audio,
+        language=language,
+        beam_size=1,
+        vad_filter=True,
+    )
+    return "".join(segment.text for segment in segments).strip()
+
+
+async def speech_loop(
+    stop_event: threading.Event,
+    model_name: str,
+    microphone: int | None,
+    language: str,
+    codex_timeout: int,
+    codex_path: str | None,
+) -> None:
+    """Listen to the local microphone and broadcast recognized light commands."""
+    from faster_whisper import WhisperModel
+
+    LOGGER.info("Loading local faster-whisper '%s' model; it downloads from Hugging Face on first use.", model_name)
+    model = await asyncio.to_thread(WhisperModel, model_name, device="cpu", compute_type="int8")
+    audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=4)
+
+    def on_audio(indata: np.ndarray, _: int, __: Any, status: sd.CallbackFlags) -> None:
+        if status:
+            LOGGER.warning("Microphone status: %s", status)
+        try:
+            audio_queue.put_nowait(indata[:, 0].copy())
+        except queue.Full:
+            LOGGER.warning("Microphone queue is full; dropping audio chunk.")
+
+    with sd.InputStream(
+        samplerate=16_000,
+        channels=1,
+        dtype="float32",
+        blocksize=48_000,
+        device=microphone,
+        callback=on_audio,
+    ):
+        LOGGER.info("STT is listening on microphone %s.", "default" if microphone is None else microphone)
+        while not stop_event.is_set():
+            try:
+                audio = await asyncio.to_thread(audio_queue.get, True, 0.25)
+            except queue.Empty:
+                continue
+
+            transcript = await asyncio.to_thread(transcribe_audio, model, audio, language)
+            if transcript:
+                LOGGER.info("STT: %s", transcript)
+                update_stt_text(f"{transcript} | Codex 분석 중...")
+                signal = await asyncio.to_thread(codex_signal, transcript, codex_timeout, codex_path)
+                if signal is None:
+                    update_stt_text(f"{transcript} | Codex 분석 실패")
+                    continue
+
+                gesture = {"1": "주먹", "3": "보", "0": "명령 없음", "2": "가위"}[signal]
+                update_stt_text(f"{transcript} | Codex: {gesture} (type {signal})")
+                if signal in {LIGHT_OFF_SIGNAL, LIGHT_ON_SIGNAL}:
+                    LOGGER.info("Codex recognized %s; broadcasting signal type %s.", gesture, signal)
+                    await clients.broadcast({"type": signal})
+
+
 async def capture_loop(
     stop_event: threading.Event,
     camera_index: int,
@@ -262,6 +453,7 @@ async def capture_loop(
 
                 annotated = frame.copy()
                 draw_hands(annotated, detected_hands)
+                draw_stt_overlay(annotated)
                 encoded, jpeg = cv2.imencode(".jpg", annotated)
                 if encoded:
                     with frame_lock:
@@ -284,11 +476,20 @@ async def run_server(args: argparse.Namespace) -> None:
     server = uvicorn.Server(config)
     stop_event = threading.Event()
     server_task = asyncio.create_task(server.serve())
+    speech_task = None
+    if not args.no_stt:
+        speech_task = asyncio.create_task(
+            speech_loop(stop_event, args.stt_model, args.microphone, args.stt_language, args.codex_timeout, args.codex_path)
+        )
     try:
         await capture_loop(stop_event, args.camera, not args.no_display, args.max_hands, Path(args.model))
     finally:
         stop_event.set()
         server.should_exit = True
+        if speech_task:
+            speech_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await speech_task
         with contextlib.suppress(asyncio.CancelledError):
             await server_task
 
@@ -301,6 +502,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-hands", type=int, default=2, choices=range(1, 5), metavar="1-4", help="Maximum hands to track.")
     parser.add_argument("--no-display", action="store_true", help="Disable the annotated camera window.")
     parser.add_argument("--model", default=str(Path(__file__).with_name("models") / "hand_landmarker.task"), help="MediaPipe 1.x model path; downloaded on first use.")
+    parser.add_argument("--no-stt", action="store_true", help="Disable local microphone speech recognition.")
+    parser.add_argument("--stt-model", default="small", help="faster-whisper model name (default: small).")
+    parser.add_argument("--microphone", type=int, help="Microphone device index (default: system default).")
+    parser.add_argument("--stt-language", default="ko", help="Whisper language code (default: ko).")
+    parser.add_argument("--codex-timeout", type=int, default=45, help="Seconds to wait for each Codex exec result (default: 45).")
+    parser.add_argument("--codex-path", help="Full path to codex.exe when it is not on PATH.")
     parser.add_argument("--log-level", default="info", choices=("critical", "error", "warning", "info", "debug"))
     return parser.parse_args()
 
